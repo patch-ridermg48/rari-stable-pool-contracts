@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: UNLICENSED
+const erc20Abi = require('./abi/ERC20.json');
+
+const currencies = require('./fixtures/currencies.json');
+const pools = require('./fixtures/fuse.json');
+
+const RariFundController = artifacts.require("RariFundController");
+const RariFundManager = artifacts.require("RariFundManager");
+const RariFundToken = artifacts.require("RariFundToken");
+const RariFundPriceConsumer = artifacts.require("RariFundPriceConsumer");
+
+// These tests expect the owner and the fund rebalancer of RariFundManager to be set to process.env.DEVELOPMENT_ADDRESS
+contract("RariFundManager, RariFundController", accounts => {
+  it("should deposit to the fund, approve and deposit to Fuse pools, accrue interest, and withdraw from the fund", async () => {
+    let fundControllerInstance = await RariFundController.deployed();
+    let fundManagerInstance = await (parseInt(process.env.UPGRADE_FROM_LAST_VERSION) > 0 ? RariFundManager.at(process.env.UPGRADE_FUND_MANAGER_ADDRESS) : RariFundManager.deployed());
+    if (parseInt(process.env.UPGRADE_FROM_LAST_VERSION) > 0) RariFundManager.address = process.env.UPGRADE_FUND_MANAGER_ADDRESS;
+    let fundTokenInstance = await (parseInt(process.env.UPGRADE_FROM_LAST_VERSION) > 0 ? RariFundToken.at(process.env.UPGRADE_FUND_TOKEN_ADDRESS) : RariFundToken.deployed());
+    let fundPriceConsumerInstance = await (parseInt(process.env.UPGRADE_FROM_LAST_VERSION) > 0 ? RariFundPriceConsumer.at(process.env.UPGRADE_FUND_PRICE_CONSUMER_ADDRESS) : RariFundPriceConsumer.deployed());
+
+    // Get currency prices in USD used by contracts
+    var currencyPricesInUsd = await fundPriceConsumerInstance.getCurrencyPricesInUsd.call();
+
+    // For each currency of each pool
+    for (const poolName of Object.keys(pools)) for (const currencyCode of Object.keys(pools[poolName].currencies)) {
+      var amountBN = web3.utils.toBN(10 ** (currencies[currencyCode].decimals - 1));
+      var amountUsdBN = amountBN.mul(currencyPricesInUsd[Object.keys(currencies).indexOf(currencyCode)]).div(web3.utils.toBN(10 ** currencies[currencyCode].decimals));
+      
+      // Check balances
+      let initialAccountBalance = await fundManagerInstance.balanceOf.call(process.env.DEVELOPMENT_ADDRESS);
+      let initialFundBalance = await fundManagerInstance.getFundBalance.call();
+      let initialRftBalance = await fundTokenInstance.balanceOf.call(process.env.DEVELOPMENT_ADDRESS);
+      
+      // Approve tokens to RariFundManager
+      var erc20Contract = new web3.eth.Contract(erc20Abi, currencies[currencyCode].tokenAddress);
+      await erc20Contract.methods.approve(RariFundManager.address, amountBN.toString()).send({ from: process.env.DEVELOPMENT_ADDRESS });
+
+      // RariFundManager.deposit
+      await fundManagerInstance.deposit(currencyCode, amountBN, { from: process.env.DEVELOPMENT_ADDRESS });
+
+      // Check balances and interest
+      let postDepositAccountBalance = await fundManagerInstance.balanceOf.call(process.env.DEVELOPMENT_ADDRESS);
+      assert(postDepositAccountBalance.gte(initialAccountBalance.add(amountUsdBN).mul(web3.utils.toBN(999999)).div(web3.utils.toBN(1000000))));
+      let postDepositFundBalance = await fundManagerInstance.getFundBalance.call();
+      assert(postDepositFundBalance.gte(initialFundBalance.add(amountUsdBN).mul(web3.utils.toBN(999999)).div(web3.utils.toBN(1000000))));
+      let postDepositRftBalance = await fundTokenInstance.balanceOf.call(process.env.DEVELOPMENT_ADDRESS);
+      assert(postDepositRftBalance.gt(initialRftBalance));
+      let postDepositInterestAccrued = await fundManagerInstance.getInterestAccrued.call();
+      let postDepositPoolBalance = await fundControllerInstance.getPoolBalance.call(100 + Object.keys(pools).indexOf(poolName), currencyCode);
+
+      // Deposit to pool (using Compound as an example)
+      // TODO: Ideally, deposit to pool via rari-fund-rebalancer
+      await fundControllerInstance.approveToPool(100 + Object.keys(pools).indexOf(poolName), currencyCode, poolName === "mStable" ? web3.utils.toBN(2).pow(web3.utils.toBN(256)).subn(1) : amountBN, { from: process.env.DEVELOPMENT_ADDRESS });
+      await fundControllerInstance.depositToPool(100 + Object.keys(pools).indexOf(poolName), currencyCode, amountBN, { from: process.env.DEVELOPMENT_ADDRESS });
+
+      // Force accrue interest
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      await web3.eth.sendTransaction({ from: process.env.DEVELOPMENT_ADDRESS, to: process.env.DEVELOPMENT_ADDRESS, value: 0 });
+
+      // Check balances and interest after waiting for interest
+      var requireInterestAccrual = false;
+      var acceptMarginOfError = true;
+      if (acceptMarginOfError) var usdMarginOfErrorBN = web3.utils.toBN(1e13);
+      let preWithdrawalAccountBalance = await fundManagerInstance.balanceOf.call(process.env.DEVELOPMENT_ADDRESS);
+      assert(preWithdrawalAccountBalance[requireInterestAccrual ? "gt" : "gte"](acceptMarginOfError ? postDepositAccountBalance.sub(usdMarginOfErrorBN) : postDepositAccountBalance));
+      let preWithdrawalFundBalance = await fundManagerInstance.getFundBalance.call();
+      assert(preWithdrawalFundBalance[requireInterestAccrual ? "gt" : "gte"](acceptMarginOfError ? postDepositFundBalance.sub(usdMarginOfErrorBN) : postDepositFundBalance));
+      let preWithdrawalRftBalance = await fundTokenInstance.balanceOf.call(process.env.DEVELOPMENT_ADDRESS);
+      assert(preWithdrawalRftBalance.eq(postDepositRftBalance));
+      let preWithdrawalInterestAccrued = await fundManagerInstance.getInterestAccrued.call();
+      assert(preWithdrawalInterestAccrued[requireInterestAccrual ? "gt" : "gte"](acceptMarginOfError ? postDepositInterestAccrued.sub(usdMarginOfErrorBN) : postDepositInterestAccrued));
+      let preWithdrawalPoolBalance = await fundControllerInstance.getPoolBalance.call(100 + Object.keys(pools).indexOf(poolName), currencyCode);
+      assert(preWithdrawalPoolBalance[requireInterestAccrual ? "gt" : "gte"](acceptMarginOfError ? postDepositPoolBalance.add(amountBN).sub(usdMarginOfErrorBN) : postDepositPoolBalance.add(amountBN)));
+
+      // RariFundManager.withdraw
+      var withdrawalAmountBN = web3.utils.BN.min(amountBN, preWithdrawalPoolBalance);
+      await fundManagerInstance.withdraw(currencyCode, withdrawalAmountBN, { from: process.env.DEVELOPMENT_ADDRESS, nonce: await web3.eth.getTransactionCount(process.env.DEVELOPMENT_ADDRESS) });
+
+      // TODO: Check balances and assert with post-interest balances
+      let finalAccountBalance = await fundManagerInstance.balanceOf.call(process.env.DEVELOPMENT_ADDRESS);
+      assert(finalAccountBalance.lt(preWithdrawalAccountBalance));
+      let finalFundBalance = await fundManagerInstance.getFundBalance.call();
+      assert(finalFundBalance.lt(preWithdrawalFundBalance));
+      let finalRftBalance = await fundTokenInstance.balanceOf.call(process.env.DEVELOPMENT_ADDRESS);
+      assert(finalRftBalance.lt(preWithdrawalRftBalance));
+    }
+  });
+});
